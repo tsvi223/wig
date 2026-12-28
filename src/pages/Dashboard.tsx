@@ -74,7 +74,7 @@ function greeting(): string {
 }
 
 export function Dashboard() {
-  const { state, openModal } = useApp();
+  const { state, openModal, auth } = useApp();
   const navigate = useNavigate();
   const today = todayISO();
 
@@ -143,7 +143,7 @@ export function Dashboard() {
             {hebrewFullDate()}
           </div>
           <h1 className="font-display text-[32px] font-bold leading-tight tracking-tight text-ink sm:text-[38px]">
-            {greeting()}, {BRAND.owner.split(" ")[0]}{" "}
+            {greeting()}, {(auth?.user.name?.trim() || BRAND.owner).split(" ")[0]}{" "}
             <span className="inline-block align-middle text-[26px]">✦</span>
           </h1>
           <p className="mt-1.5 text-[14px] text-ink-soft">

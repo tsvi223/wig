@@ -7,6 +7,7 @@ import { WigFormModal } from "./WigFormModal";
 import { GiftCardFormModal } from "./GiftCardFormModal";
 import { RedeemCardModal, TopUpModal } from "./CardActionModals";
 import { SavedCardModal } from "./SavedCardModal";
+import { TeamModal } from "./TeamModal";
 
 export function ModalHost() {
   const { modal, closeModal, state } = useApp();
@@ -72,6 +73,8 @@ export function ModalHost() {
         />
       );
     }
+    case "team":
+      return <TeamModal key={key} onClose={closeModal} />;
     default:
       return null;
   }

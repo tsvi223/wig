@@ -32,6 +32,10 @@ jobs:
 
       - name: Build
         run: npm run build
+        env:
+          # Optional repository variable Settings → Variables → VITE_API_URL.
+          # When unset/empty, Pages builds the static demo (localStorage) version.
+          VITE_API_URL: ${{ vars.VITE_API_URL }}
 
       - name: Configure Pages
         uses: actions/configure-pages@v5

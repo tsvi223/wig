@@ -4,3 +4,11 @@ dist
 .DS_Store
 *.local
 *.log
+
+# Environment files (secrets stay out of git; keep the examples)
+.env
+.env.*
+!.env.example
+server/.env
+server/.env.*
+!server/.env.example

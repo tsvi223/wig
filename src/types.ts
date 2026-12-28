@@ -204,4 +204,5 @@ export type ModalState =
   | { type: "topup-card"; cardId: string }
   | { type: "saved-card"; customerId?: string }
   | { type: "charge-card"; cardId: string }
+  | { type: "team" }
   | null;

@@ -14,6 +14,7 @@ import {
   Info,
   Layers,
   LayoutDashboard,
+  LogOut,
   Menu,
   PackagePlus,
   Plus,
@@ -51,8 +52,32 @@ const NAV_ITEMS = [
   { to: "/finance", label: "כספים ותשלומים", icon: Wallet },
 ];
 
+const ROLE_LABELS: Record<string, string> = {
+  owner: "בעלת הסלון",
+  stylist: "מעצבת שיער",
+  cashier: "קופאית / קבלה",
+};
+
+function userName(auth: ReturnType<typeof useApp>["auth"]): string {
+  return auth?.user.name?.trim() || BRAND.owner;
+}
+
+function userInitials(auth: ReturnType<typeof useApp>["auth"]): string {
+  const parts = userName(auth).split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "רל";
+  return parts
+    .slice(0, 2)
+    .map((p) => p.charAt(0))
+    .join("");
+}
+
+function userRoleLabel(auth: ReturnType<typeof useApp>["auth"]): string {
+  if (!auth || auth.mode === "demo") return "בעלת הסלון · מנהלת";
+  return ROLE_LABELS[auth.user.role ?? "owner"] ?? "צוות הסלון";
+}
+
 function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onClose?: () => void }) {
-  const { state } = useApp();
+  const { state, auth } = useApp();
   const location = useLocation();
 
   const activeOrders = state.orders.filter(
@@ -172,11 +197,14 @@ function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onClose?: (
       <div className="relative z-10 border-t border-white/10 px-4 py-4">
         <div className="flex items-center gap-3 rounded-[16px] bg-white/[0.055] px-3 py-2.5">
           <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#f6e3e5] to-[#e1a9b6] text-[14px] font-bold text-[#5d2e3d] ring-2 ring-white/20">
-            רל
+            {userInitials(auth)}
           </span>
           <div className="min-w-0 flex-1">
-            <div className="truncate text-[13px] font-semibold text-white">{BRAND.owner}</div>
-            <div className="truncate text-[11px] text-[#c9b3ad]">בעלת הסלון · מנהלת</div>
+            <div className="truncate text-[13px] font-semibold text-white">{userName(auth)}</div>
+            <div className="truncate text-[11px] text-[#c9b3ad]">
+              {auth?.mode === "demo" ? "מצב דמו · " : ""}
+              {userRoleLabel(auth)}
+            </div>
           </div>
           <span className="h-2 w-2 rounded-full bg-[#7fc59a] shadow-[0_0_0_3px_rgba(127,197,154,0.18)]" />
         </div>
@@ -581,7 +609,7 @@ function Notifications() {
 /* ---------------- Profile menu ---------------- */
 
 function ProfileMenu() {
-  const { resetDemo, toast } = useApp();
+  const { resetDemo, toast, auth, openModal, logout } = useApp();
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
 
@@ -593,6 +621,11 @@ function ProfileMenu() {
     return () => document.removeEventListener("pointerdown", onDown);
   }, []);
 
+  const isDemo = !auth || auth.mode === "demo";
+  const isOwner = isDemo || auth?.user.role === "owner";
+  const name = userName(auth);
+  const salon = auth?.salonName || BRAND.salon;
+
   return (
     <div className="relative" ref={ref}>
       <button
@@ -601,44 +634,109 @@ function ProfileMenu() {
         className="flex h-10 w-10 items-center justify-center rounded-full bg-gradient-to-br from-[#f6e3e5] to-[#e1a9b6] text-[13px] font-bold text-[#5d2e3d] ring-2 ring-paper transition hover:brightness-105"
         aria-label="תפריט משתמש"
       >
-        רל
+        {userInitials(auth)}
       </button>
       {open && (
-        <div className="absolute left-0 top-[calc(100%+10px)] z-50 w-[250px] rounded-[20px] border border-line bg-paper p-2 shadow-[0_24px_60px_-20px_rgba(36,26,29,0.35)] animate-scale-in">
+        <div className="absolute left-0 top-[calc(100%+10px)] z-50 w-[270px] rounded-[20px] border border-line bg-paper p-2 shadow-[0_24px_60px_-20px_rgba(36,26,29,0.35)] animate-scale-in">
           <div className="flex items-center gap-3 border-b border-line-soft px-2.5 pb-3 pt-2">
-            <span className="flex h-10 w-10 items-center justify-center rounded-full bg-gradient-to-br from-[#f6e3e5] to-[#e1a9b6] text-[13px] font-bold text-[#5d2e3d]">
-              רל
+            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#f6e3e5] to-[#e1a9b6] text-[13px] font-bold text-[#5d2e3d]">
+              {userInitials(auth)}
             </span>
-            <div>
-              <div className="text-[13px] font-bold text-ink">{BRAND.owner}</div>
-              <div className="text-[11.5px] text-ink-faint">{BRAND.salon}</div>
+            <div className="min-w-0">
+              <div className="truncate text-[13px] font-bold text-ink">{name}</div>
+              <div className="truncate text-[11.5px] text-ink-faint">{salon}</div>
+              {auth?.user.email && (
+                <div dir="ltr" className="truncate text-left text-[11px] text-ink-faint">
+                  {auth.user.email}
+                </div>
+              )}
             </div>
           </div>
-          <div className="px-2.5 pb-1 pt-2.5 text-[10.5px] font-bold uppercase tracking-[0.14em] text-ink-faint">
-            נתוני הדגמה
-          </div>
-          <button
-            onClick={() => {
-              if (window.confirm("לאפס את כל נתוני הדמו לנתונים ההתחלתיים?")) {
-                resetDemo();
+
+          {isDemo ? (
+            <>
+              <div className="px-2.5 pb-1 pt-2.5 text-[10.5px] font-bold uppercase tracking-[0.14em] text-ink-faint">
+                נתוני הדגמה
+              </div>
+              <button
+                onClick={() => {
+                  if (window.confirm("לאפס את כל נתוני הדמו לנתונים ההתחלתיים?")) {
+                    resetDemo();
+                    setOpen(false);
+                  }
+                }}
+                className="mt-1 flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-right text-[13px] font-medium text-ink transition hover:bg-cream"
+              >
+                <RotateCcw size={15} className="text-rose-dark" />
+                איפוס נתוני הדמו
+              </button>
+              <button
+                onClick={() => {
+                  setOpen(false);
+                  toast("הנתונים נשמרים אוטומטית בדפדפן שלך", "info");
+                }}
+                className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-right text-[13px] font-medium text-ink transition hover:bg-cream"
+              >
+                <Info size={15} className="text-ink-faint" />
+                איך נשמרים הנתונים?
+              </button>
+            </>
+          ) : (
+            <>
+              <div className="px-2.5 pb-1 pt-2.5 text-[10.5px] font-bold uppercase tracking-[0.14em] text-ink-faint">
+                {userRoleLabel(auth)}
+              </div>
+              {isOwner && (
+                <>
+                  <button
+                    onClick={() => {
+                      setOpen(false);
+                      openModal({ type: "team" });
+                    }}
+                    className="mt-1 flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-right text-[13px] font-medium text-ink transition hover:bg-cream"
+                  >
+                    <UsersRound size={15} className="text-rose-dark" />
+                    ניהול צוות הסלון
+                  </button>
+                  <button
+                    onClick={() => {
+                      if (window.confirm("לאפס את כל נתוני הסלון לנתוני ההתחלתיים? הפעולה תשפיע על כל הצוות.")) {
+                        resetDemo();
+                        setOpen(false);
+                      }
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-right text-[13px] font-medium text-ink transition hover:bg-cream"
+                  >
+                    <RotateCcw size={15} className="text-rose-dark" />
+                    איפוס נתוני הסלון
+                  </button>
+                </>
+              )}
+              <button
+                onClick={() => {
+                  setOpen(false);
+                  toast("הנתונים נשמרים בשרת MongoDB ומסונכרנים לכל הצוות בזמן אמת", "info");
+                }}
+                className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-right text-[13px] font-medium text-ink transition hover:bg-cream"
+              >
+                <Info size={15} className="text-ink-faint" />
+                איך נשמרים הנתונים?
+              </button>
+            </>
+          )}
+
+          <div className="mt-1 border-t border-line-soft pt-1">
+            <button
+              onClick={() => {
                 setOpen(false);
-              }
-            }}
-            className="mt-1 flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-right text-[13px] font-medium text-ink transition hover:bg-cream"
-          >
-            <RotateCcw size={15} className="text-rose-dark" />
-            איפוס נתוני הדמו
-          </button>
-          <button
-            onClick={() => {
-              setOpen(false);
-              toast("הנתונים נשמרים אוטומטית בדפדפן שלך", "info");
-            }}
-            className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-right text-[13px] font-medium text-ink transition hover:bg-cream"
-          >
-            <Info size={15} className="text-ink-faint" />
-            איך נשמרים הנתונים?
-          </button>
+                logout();
+              }}
+              className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-right text-[13px] font-medium text-[#984343] transition hover:bg-[#faeaea]"
+            >
+              <LogOut size={15} />
+              {isDemo ? "יציאה ממצב דמו" : "התנתקות"}
+            </button>
+          </div>
         </div>
       )}
     </div>
@@ -730,6 +828,7 @@ function MobileNav() {
 /* ---------------- Layout ---------------- */
 
 export function Layout() {
+  const { auth } = useApp();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [mobileSearch, setMobileSearch] = useState(false);
   const location = useLocation();
@@ -780,7 +879,7 @@ export function Layout() {
                 <span className="h-1.5 w-1.5 rounded-full bg-rose" />
                 {hebrewFullDate()}
               </div>
-              <div className="mt-0.5 text-[11px] text-ink-faint">{BRAND.salon}</div>
+              <div className="mt-0.5 text-[11px] text-ink-faint">{auth?.salonName || BRAND.salon}</div>
             </div>
 
             <div className="flex flex-1 items-center justify-center px-1 md:px-4">

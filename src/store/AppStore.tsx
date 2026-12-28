@@ -7,33 +7,46 @@ import {
   type ReactNode,
 } from "react";
 import type {
-  Activity,
-  Appointment,
   AppState,
+  Appointment,
   Customer,
   GiftCard,
-  GiftCardDesign,
-  GiftCardType,
   ModalState,
   Payment,
   SavedCard,
-  ServiceKey,
   Wig,
   WorkOrder,
 } from "../types";
+import * as domain from "../domain";
+import {
+  EMPTY_STATE,
+  type AppointmentInput,
+  type CustomerInput,
+  type GiftCardInput,
+  type OrderInput,
+  type PaymentInput,
+  type RedeemInput,
+  type SavedCardInput,
+  type WigInput,
+} from "../domain";
 import { createSeedState, loadState, saveState } from "../data/seed";
+import { BRAND } from "../lib/constants";
 import {
   addDays,
-  addMonths,
-  detectBrand,
   formatILS,
-  generateGiftCode,
-  giftCardStatus,
-  nowISO,
   todayISO,
   uid,
 } from "../lib/format";
 import { orderBalance, orderPaid } from "../lib/selectors";
+import * as api from "../lib/api";
+import {
+  ApiError,
+  apiConfigured,
+  getStoredToken,
+  storeToken,
+  type AuthPayload,
+  type UserRole,
+} from "../lib/api";
 
 export type ToastTone = "success" | "info" | "error";
 export interface ToastItem {
@@ -42,56 +55,43 @@ export interface ToastItem {
   tone: ToastTone;
 }
 
-export type CustomerInput = Omit<Customer, "id" | "joinedAt" | "avatarTone"> & {
-  joinedAt?: string;
-  avatarTone?: number;
-};
+export type AuthMode = "api" | "demo";
+export type AppPhase = "boot" | "auth" | "ready";
 
-export type WigInput = Omit<Wig, "id" | "code" | "receivedAt"> & {
-  code?: string;
-  receivedAt?: string;
-};
-
-export type OrderInput = Omit<WorkOrder, "id" | "number" | "createdAt" | "deliveredAt"> & {
-  createdAt?: string;
-};
-
-export type PaymentInput = Omit<Payment, "id" | "status"> & {
-  status?: Payment["status"];
-};
-
-export interface GiftCardInput {
-  type: GiftCardType;
-  design: GiftCardDesign;
-  recipientName: string;
-  customerId?: string;
-  title?: string;
-  initialValue?: number;
-  unitPrice?: number;
-  treatmentsTotal?: number;
-  serviceName?: string;
-  message?: string;
-  expiresAt?: string;
-  code?: string;
+export interface AuthSession {
+  mode: AuthMode;
+  user: {
+    id?: string;
+    name: string;
+    email?: string;
+    role?: UserRole;
+  };
+  salonName: string;
 }
 
-export interface RedeemInput {
-  amount?: number;
-  units?: number;
-  description: string;
-  orderId?: string;
-}
-
-export interface SavedCardInput {
-  customerId: string;
-  cardNumber: string;
-  expiry: string;
-  holderName: string;
-  isDefault?: boolean;
-}
+export type {
+  AppointmentInput,
+  CustomerInput,
+  GiftCardInput,
+  OrderInput,
+  PaymentInput,
+  RedeemInput,
+  SavedCardInput,
+  WigInput,
+};
 
 interface AppContextValue {
   state: AppState;
+  phase: AppPhase;
+  auth: AuthSession | null;
+  authNotice: string | null;
+  dismissAuthNotice: () => void;
+  apiConfigured: boolean;
+  login: (email: string, password: string) => Promise<void>;
+  register: (input: api.RegisterInput) => Promise<void>;
+  enterDemo: () => void;
+  logout: () => void;
+
   modal: ModalState;
   openModal: (modal: NonNullable<ModalState>) => void;
   closeModal: () => void;
@@ -107,7 +107,7 @@ interface AppContextValue {
   addOrder: (input: OrderInput) => WorkOrder;
   updateOrder: (id: string, patch: Partial<WorkOrder>) => void;
   addPayment: (input: PaymentInput) => Payment;
-  addAppointment: (input: Omit<Appointment, "id">) => Appointment;
+  addAppointment: (input: AppointmentInput) => Appointment;
   updateAppointment: (id: string, patch: Partial<Appointment>) => void;
   addGiftCard: (input: GiftCardInput) => GiftCard;
   updateGiftCard: (id: string, patch: Partial<GiftCard>) => void;
@@ -122,47 +122,58 @@ interface AppContextValue {
 
 const AppContext = createContext<AppContextValue | null>(null);
 
-function makeActivity(entry: Omit<Activity, "id" | "date"> & { date?: string }): Activity {
-  return {
-    id: uid("act"),
-    date: entry.date ?? nowISO(),
-    type: entry.type,
-    title: entry.title,
-    description: entry.description,
-    customerId: entry.customerId,
-  };
-}
+const DEMO_SESSION_KEY = "sheitel-demo-session-v1";
 
-function payLabel(method: Payment["method"]): string {
-  switch (method) {
-    case "כרטיס אשראי":
-      return "בכרטיס אשראי";
-    case "צ׳ק":
-      return "בצ׳ק";
-    case "העברה בנקאית":
-      return "בהעברה בנקאית";
-    case "ביט":
-      return "בביט";
-    case "שובר מתנה":
-      return "בשובר מתנה";
-    default:
-      return "במזומן";
+function hasDemoSession(): boolean {
+  if (apiConfigured) return false;
+  try {
+    return sessionStorage.getItem(DEMO_SESSION_KEY) === "1";
+  } catch {
+    return false;
   }
 }
 
+function setDemoSession(on: boolean): void {
+  try {
+    if (on) sessionStorage.setItem(DEMO_SESSION_KEY, "1");
+    else sessionStorage.removeItem(DEMO_SESSION_KEY);
+  } catch {
+    // sessionStorage unavailable — demo session lasts for this page only
+  }
+}
+
+function demoAuthSession(): AuthSession {
+  return {
+    mode: "demo",
+    user: { name: BRAND.owner, role: "owner" },
+    salonName: BRAND.salon,
+  };
+}
+
 export function AppProvider({ children }: { children: ReactNode }) {
-  const [state, setState] = useState<AppState>(() => loadState());
+  const demoAtBoot = hasDemoSession();
+  const [state, setState] = useState<AppState>(() => (demoAtBoot ? loadState() : EMPTY_STATE));
   const stateRef = useRef(state);
   stateRef.current = state;
+
+  const [auth, setAuth] = useState<AuthSession | null>(() => (demoAtBoot ? demoAuthSession() : null));
+  const authRef = useRef<AuthSession | null>(auth);
+  authRef.current = auth;
+
+  const [phase, setPhase] = useState<AppPhase>(demoAtBoot ? "ready" : apiConfigured ? "boot" : "auth");
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
 
   const [modal, setModal] = useState<ModalState>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
-  useEffect(() => {
-    saveState(state);
-  }, [state]);
+  /* server sync bookkeeping */
+  const pendingRef = useRef(0);
+  const seqRef = useRef(0);
+  const appliedRevRef = useRef(0);
+  const batchBestRef = useRef<{ rev: number; state: AppState } | null>(null);
+  const batchFailedRef = useRef(false);
 
-  function commit(next: AppState) {
+  function pushState(next: AppState) {
     stateRef.current = next;
     setState(next);
   }
@@ -187,53 +198,244 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setModal(null);
   }
 
+  function resetSyncRefs() {
+    pendingRef.current = 0;
+    appliedRevRef.current = 0;
+    batchBestRef.current = null;
+    batchFailedRef.current = false;
+  }
+
+  function handleUnauthorized() {
+    if (authRef.current === null) return;
+    storeToken(null);
+    authRef.current = null;
+    setAuth(null);
+    pushState(EMPTY_STATE);
+    setModal(null);
+    resetSyncRefs();
+    setAuthNotice("פג תוקף ההתחברות — יש להתחבר מחדש");
+    setPhase("auth");
+  }
+
+  async function completeApiAuth(payload: AuthPayload) {
+    storeToken(payload.token);
+    try {
+      const snapshot = await api.getState();
+      resetSyncRefs();
+      appliedRevRef.current = snapshot.rev;
+      pushState(snapshot.state);
+      const session: AuthSession = {
+        mode: "api",
+        user: payload.user,
+        salonName: payload.salon.name,
+      };
+      authRef.current = session;
+      setAuth(session);
+      setAuthNotice(null);
+      setModal(null);
+      setPhase("ready");
+    } catch (err) {
+      storeToken(null);
+      throw err;
+    }
+  }
+
+  async function login(email: string, password: string): Promise<void> {
+    const payload = await api.login({ email, password });
+    await completeApiAuth(payload);
+  }
+
+  async function register(input: api.RegisterInput): Promise<void> {
+    const payload = await api.register(input);
+    await completeApiAuth(payload);
+  }
+
+  function enterDemo(): void {
+    const demoState = loadState();
+    resetSyncRefs();
+    pushState(demoState);
+    const session = demoAuthSession();
+    setDemoSession(true);
+    authRef.current = session;
+    setAuth(session);
+    setAuthNotice(null);
+    setModal(null);
+    setPhase("ready");
+  }
+
+  function logout(): void {
+    storeToken(null);
+    setDemoSession(false);
+    authRef.current = null;
+    setAuth(null);
+    pushState(EMPTY_STATE);
+    setModal(null);
+    resetSyncRefs();
+    setAuthNotice(null);
+    setPhase("auth");
+  }
+
+  /* Restore an existing API session on page load. */
+  useEffect(() => {
+    if (!apiConfigured) return;
+    let cancelled = false;
+    (async () => {
+      if (!getStoredToken()) {
+        if (!cancelled) setPhase("auth");
+        return;
+      }
+      try {
+        const me = await api.getMe();
+        const snapshot = await api.getState();
+        if (cancelled) return;
+        resetSyncRefs();
+        appliedRevRef.current = snapshot.rev;
+        pushState(snapshot.state);
+        const session: AuthSession = { mode: "api", user: me.user, salonName: me.salon.name };
+        authRef.current = session;
+        setAuth(session);
+        setPhase("ready");
+      } catch (err) {
+        if (cancelled) return;
+        if (err instanceof ApiError && (err.status === 401 || err.status === 404)) {
+          storeToken(null);
+        } else {
+          setAuthNotice("לא הצלחנו להתחבר לשרת — נסי שוב או היכנסי למצב דמו.");
+        }
+        setPhase("auth");
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /* Demo mode keeps saving to localStorage, exactly like the original offline demo. */
+  useEffect(() => {
+    if (auth?.mode === "demo" && phase === "ready") {
+      saveState(state);
+    }
+  }, [state, auth, phase]);
+
+  async function drainSync() {
+    if (authRef.current?.mode !== "api") return;
+    const failed = batchFailedRef.current;
+    batchFailedRef.current = false;
+    const best = batchBestRef.current;
+    batchBestRef.current = null;
+
+    if (failed || !best) {
+      const seqAtStart = seqRef.current;
+      try {
+        const snapshot = await api.getState();
+        if (seqRef.current !== seqAtStart) return; // newer mutations are in flight; their drain applies a fresher snapshot
+        appliedRevRef.current = snapshot.rev;
+        pushState(snapshot.state);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) handleUnauthorized();
+      }
+      return;
+    }
+    if (best.rev > appliedRevRef.current) {
+      appliedRevRef.current = best.rev;
+      pushState(best.state);
+    }
+  }
+
+  function syncApi<T>(call: () => Promise<api.MutationPayload<T>>): void {
+    if (authRef.current?.mode !== "api") return;
+    pendingRef.current += 1;
+    seqRef.current += 1;
+    call()
+      .then((res) => {
+        const best = batchBestRef.current;
+        if (!best || res.rev > best.rev) batchBestRef.current = { rev: res.rev, state: res.state };
+      })
+      .catch((err: unknown) => {
+        batchFailedRef.current = true;
+        if (err instanceof ApiError) {
+          if (err.status === 401) {
+            handleUnauthorized();
+            return;
+          }
+          toast(err.message || "הפעולה נכשלה", "error");
+        } else {
+          toast("שגיאת חיבור לשרת — הנתונים יסונכרנו מחדש", "error");
+        }
+      })
+      .finally(() => {
+        pendingRef.current -= 1;
+        if (pendingRef.current === 0) void drainSync();
+      });
+  }
+
   const value: AppContextValue = {
     state,
+    phase,
+    auth,
+    authNotice,
+    dismissAuthNotice: () => setAuthNotice(null),
+    apiConfigured,
+    login,
+    register,
+    enterDemo,
+    logout,
+
     modal,
     openModal,
     closeModal,
     toasts,
     toast,
     dismissToast,
+
     resetDemo() {
-      commit(createSeedState());
-      toast("נתוני הדמו אופסו בהצלחה", "info");
+      if (authRef.current?.mode !== "api") {
+        pushState(createSeedState());
+        toast("נתוני הדמו אופסו בהצלחה", "info");
+        return;
+      }
+      pendingRef.current += 1;
+      seqRef.current += 1;
+      api
+        .resetState()
+        .then((res) => {
+          const best = batchBestRef.current;
+          if (!best || res.rev > best.rev) batchBestRef.current = { rev: res.rev, state: res.state };
+          toast("נתוני הדמו אופסו בהצלחה", "info");
+        })
+        .catch((err: unknown) => {
+          batchFailedRef.current = true;
+          if (err instanceof ApiError) {
+            if (err.status === 401) {
+              handleUnauthorized();
+              return;
+            }
+            toast(err.message || "האיפוס נכשל", "error");
+          } else {
+            toast("שגיאת חיבור לשרת", "error");
+          }
+        })
+        .finally(() => {
+          pendingRef.current -= 1;
+          if (pendingRef.current === 0) void drainSync();
+        });
     },
 
     addCustomer(input) {
-      const s = stateRef.current;
-      const customer: Customer = {
-        ...input,
-        id: uid("c"),
-        joinedAt: input.joinedAt ?? todayISO(),
-        avatarTone: input.avatarTone ?? s.customers.length % 6,
-      };
-      const next: AppState = {
-        ...s,
-        customers: [customer, ...s.customers],
-        activity: [
-          makeActivity({
-            customerId: customer.id,
-            type: "customer",
-            title: "כרטיס לקוחה חדש",
-            description: `נפתח כרטיס ל${customer.firstName} ${customer.lastName}`,
-          }),
-          ...s.activity,
-        ],
-      };
-      commit(next);
-      toast(`כרטיס הלקוחה של ${customer.firstName} ${customer.lastName} נוצר בהצלחה`);
-      return customer;
+      const res = domain.createCustomer(stateRef.current, input);
+      pushState(res.state);
+      syncApi(() => api.createCustomer({ ...input, id: res.data.id }));
+      toast(`כרטיס הלקוחה של ${res.data.firstName} ${res.data.lastName} נוצר בהצלחה`);
+      return res.data;
     },
 
     updateCustomer(id, patch) {
       const s = stateRef.current;
       const prev = s.customers.find((c) => c.id === id);
-      const next = {
-        ...s,
-        customers: s.customers.map((c) => (c.id === id ? { ...c, ...patch } : c)),
-      };
-      commit(next);
+      const res = domain.patchCustomer(s, id, patch);
+      pushState(res.state);
+      syncApi(() => api.updateCustomer(id, patch));
       if (prev && patch.status && patch.status !== prev.status) {
         toast(`סטטוס הלקוחה עודכן ל״${patch.status}״`, "info");
       } else {
@@ -242,495 +444,139 @@ export function AppProvider({ children }: { children: ReactNode }) {
     },
 
     addWig(input) {
-      const s = stateRef.current;
-      const maxCode = s.wigs.reduce((max, w) => {
-        const n = Number(w.code.replace(/\D/g, ""));
-        return Number.isFinite(n) ? Math.max(max, n) : max;
-      }, 1053);
-      const wig: Wig = {
-        ...input,
-        id: uid("w"),
-        code: input.code?.trim() || `SH-${maxCode + 1}`,
-        receivedAt: input.receivedAt ?? todayISO(),
-      };
-      const customer = s.customers.find((c) => c.id === wig.customerId);
-      const next = {
-        ...s,
-        wigs: [wig, ...s.wigs],
-        activity: [
-          makeActivity({
-            customerId: wig.customerId,
-            type: "wig",
-            title: customer ? "פאה נוספה לכרטיס הלקוחה" : "פאה חדשה במלאי",
-            description: `${wig.model} · ${wig.code}${customer ? ` · ${customer.firstName} ${customer.lastName}` : ""}`,
-          }),
-          ...s.activity,
-        ],
-      };
-      commit(next);
-      toast(`הפאה ${wig.code} נוספה בהצלחה`);
-      return wig;
+      const res = domain.createWig(stateRef.current, input);
+      pushState(res.state);
+      syncApi(() => api.createWig({ ...input, id: res.data.id, code: res.data.code }));
+      toast(`הפאה ${res.data.code} נוספה בהצלחה`);
+      return res.data;
     },
 
     updateWig(id, patch) {
       const s = stateRef.current;
-      commit({ ...s, wigs: s.wigs.map((w) => (w.id === id ? { ...w, ...patch } : w)) });
+      const res = domain.patchWig(s, id, patch);
+      pushState(res.state);
+      syncApi(() => api.updateWig(id, patch));
       toast("פרטי הפאה עודכנו");
     },
 
     addOrder(input) {
-      const s = stateRef.current;
-      const maxNumber = s.orders.reduce((max, o) => {
-        const n = Number(o.number);
-        return Number.isFinite(n) ? Math.max(max, n) : max;
-      }, 1073);
-      const order: WorkOrder = {
-        ...input,
-        id: uid("o"),
-        number: String(maxNumber + 1),
-        createdAt: input.createdAt ?? todayISO(),
-        deliveredAt: input.status === "נמסרה" ? todayISO() : undefined,
-      };
-      let wigs = s.wigs;
-      if (order.wigId) {
-        wigs = s.wigs.map((w) => {
-          if (w.id !== order.wigId) return w;
-          if (order.status === "נמסרה") return { ...w, customerId: order.customerId, status: "אצל הלקוחה" as const };
-          if (order.service === "newWig") return { ...w, customerId: order.customerId, status: w.status === "במלאי" ? ("שמורה" as const) : w.status };
-          return { ...w, customerId: order.customerId, status: "בטיפול" as const };
-        });
-      }
-      const customer = s.customers.find((c) => c.id === order.customerId);
-      const next: AppState = {
-        ...s,
-        orders: [order, ...s.orders],
-        wigs,
-        activity: [
-          makeActivity({
-            customerId: order.customerId,
-            type: "order",
-            title: "הזמנה חדשה נפתחה",
-            description: `${customer?.firstName ?? ""} ${customer?.lastName ?? ""} · ${order.title}`.trim(),
-          }),
-          ...s.activity,
-        ],
-      };
-      commit(next);
-      toast(`הזמנה #${order.number} נפתחה בהצלחה`);
-      return order;
+      const res = domain.createOrder(stateRef.current, input);
+      pushState(res.state);
+      syncApi(() => api.createOrder({ ...input, id: res.data.id }));
+      toast(`הזמנה #${res.data.number} נפתחה בהצלחה`);
+      return res.data;
     },
 
     updateOrder(id, patch) {
       const s = stateRef.current;
-      const prev = s.orders.find((o) => o.id === id);
-      if (!prev) return;
-      const updated: WorkOrder = {
-        ...prev,
-        ...patch,
-        deliveredAt:
-          patch.status === "נמסרה"
-            ? prev.deliveredAt ?? todayISO()
-            : patch.deliveredAt ?? prev.deliveredAt,
-      };
-      let wigs = s.wigs;
-      if (patch.status && patch.status !== prev.status) {
-        if (updated.wigId) {
-          wigs = s.wigs.map((w) => {
-            if (w.id !== updated.wigId) return w;
-            if (updated.status === "נמסרה") return { ...w, status: "אצל הלקוחה" as const, customerId: updated.customerId };
-            if (updated.status === "בוטלה") {
-              return w.status === "שמורה" || w.status === "בטיפול" ? { ...w, status: "במלאי" as const, customerId: undefined } : w;
-            }
-            if (updated.status === "בטיפול" || updated.status === "ממתינה לחלקים" || updated.status === "התקבלה") {
-              return { ...w, status: "בטיפול" as const, customerId: updated.customerId };
-            }
-            return w;
-          });
-        }
-      }
-      const statusChanged = patch.status && patch.status !== prev.status;
-      const next: AppState = {
-        ...s,
-        wigs,
-        orders: s.orders.map((o) => (o.id === id ? updated : o)),
-        activity: statusChanged
-          ? [
-              makeActivity({
-                customerId: updated.customerId,
-                type: "order",
-                title: updated.status === "נמסרה" ? "הזמנה נמסרה ללקוחה" : "סטטוס הזמנה עודכן",
-                description: `#${updated.number} · ${updated.title} → ${updated.status}`,
-              }),
-              ...s.activity,
-            ]
-          : s.activity,
-      };
-      commit(next);
-      if (!statusChanged) toast("ההזמנה עודכנה");
+      const res = domain.patchOrder(s, id, patch);
+      if (!res.data) return;
+      pushState(res.state);
+      syncApi(() => api.updateOrder(id, patch));
+      if (!res.data.statusChanged) toast("ההזמנה עודכנה");
     },
 
     addPayment(input) {
-      const s = stateRef.current;
-      let cardId = input.cardId;
-      let cardLast4 = input.cardLast4;
-      if (cardId) {
-        const card = s.savedCards.find((c) => c.id === cardId);
-        if (card) cardLast4 = card.last4;
-      }
-      const payment: Payment = {
-        ...input,
-        cardId,
-        cardLast4,
-        id: uid("p"),
-        status: input.status ?? "שולם",
-      };
-      const customer = s.customers.find((c) => c.id === payment.customerId);
-      const next: AppState = {
-        ...s,
-        payments: [payment, ...s.payments],
-        activity: [
-          makeActivity({
-            customerId: payment.customerId,
-            type: "payment",
-            title: payment.status === "ממתין" ? "תשלום ממתין" : "התקבל תשלום",
-            description: `${customer?.firstName ?? ""} ${customer?.lastName ?? ""} שילמה ${formatILS(payment.amount)} ${payLabel(payment.method)}${payment.installments && payment.installments > 1 ? ` · ${payment.installments} תשלומים` : ""}`.trim(),
-            date: payment.date < todayISO() ? `${payment.date}T12:00:00` : undefined,
-          }),
-          ...s.activity,
-        ],
-      };
-      commit(next);
-      toast(`תשלום של ${formatILS(payment.amount)} נרשם בהצלחה`);
-      return payment;
+      const res = domain.createPayment(stateRef.current, input);
+      pushState(res.state);
+      syncApi(() => api.createPayment({ ...input, id: res.data.id }));
+      toast(`תשלום של ${formatILS(res.data.amount)} נרשם בהצלחה`);
+      return res.data;
     },
 
     addAppointment(input) {
-      const s = stateRef.current;
-      const appointment: Appointment = { ...input, id: uid("a") };
-      const customer = s.customers.find((c) => c.id === appointment.customerId);
-      const next: AppState = {
-        ...s,
-        appointments: [...s.appointments, appointment],
-        activity: [
-          makeActivity({
-            customerId: appointment.customerId,
-            type: "appointment",
-            title: "נקבע תור חדש",
-            description: `${customer?.firstName ?? ""} ${customer?.lastName ?? ""} · ${appointment.date} בשעה ${appointment.time}`,
-          }),
-          ...s.activity,
-        ],
-      };
-      commit(next);
+      const res = domain.createAppointment(stateRef.current, input);
+      pushState(res.state);
+      syncApi(() => api.createAppointment({ ...input, id: res.data.id }));
       toast("התור נקבע ביומן בהצלחה");
-      return appointment;
+      return res.data;
     },
 
     updateAppointment(id, patch) {
       const s = stateRef.current;
-      const prev = s.appointments.find((a) => a.id === id);
-      if (!prev) return;
-      const updated = { ...prev, ...patch };
-      const next: AppState = {
-        ...s,
-        appointments: s.appointments.map((a) => (a.id === id ? updated : a)),
-        activity:
-          patch.status && patch.status !== prev.status
-            ? [
-                makeActivity({
-                  customerId: updated.customerId,
-                  type: "appointment",
-                  title: patch.status === "בוטל" ? "תור בוטל" : patch.status === "הגיעה" ? "לקוחה הגיעה לתור" : "סטטוס תור עודכן",
-                  description: `${updated.date} בשעה ${updated.time}`,
-                }),
-                ...s.activity,
-              ]
-            : s.activity,
-      };
-      commit(next);
-      if (!patch.status) toast("התור עודכן");
+      const res = domain.patchAppointment(s, id, patch);
+      if (!res.data) return;
+      pushState(res.state);
+      syncApi(() => api.updateAppointment(id, patch));
+      if (!res.data.statusChanged) toast("התור עודכן");
     },
 
     addGiftCard(input) {
-      const s = stateRef.current;
-      const now = todayISO();
-      const isGift = input.type === "gift";
-      const value = isGift ? Math.max(0, Math.round(input.initialValue ?? 0)) : 0;
-      const totalUnits = !isGift ? Math.max(1, Math.round(input.treatmentsTotal ?? 1)) : undefined;
-      const title =
-        input.title?.trim() ||
-        (isGift ? "שובר מתנה" : `כרטיסיית ${input.serviceName || "טיפולים"}`);
-      const card: GiftCard = {
-        id: uid("g"),
-        code: input.code?.trim().toUpperCase() || generateGiftCode(),
-        type: input.type,
-        title,
-        design: input.design,
-        recipientName: input.recipientName.trim(),
-        customerId: input.customerId || undefined,
-        issuedAt: now,
-        expiresAt: input.expiresAt || addMonths(now, 12),
-        initialValue: value,
-        balance: value,
-        unitPrice: !isGift ? input.unitPrice : undefined,
-        treatmentsTotal: totalUnits,
-        treatmentsLeft: totalUnits,
-        serviceName: !isGift ? input.serviceName : undefined,
-        message: input.message?.trim() || undefined,
-        transactions: [
-          {
-            id: uid("gt"),
-            date: now,
-            kind: "issue",
-            amount: isGift ? value : undefined,
-            units: totalUnits,
-            description: isGift ? "הנפקת שובר מתנה" : `הנפקת כרטיסייה — ${totalUnits} טיפולים`,
-          },
-        ],
-      };
-      const next: AppState = {
-        ...s,
-        giftCards: [card, ...s.giftCards],
-        activity: [
-          makeActivity({
-            customerId: card.customerId,
-            type: "card",
-            title: isGift ? "שובר מתנה הונפק" : "כרטיסיית טיפולים הונפקה",
-            description: `${card.title} · ${card.recipientName} · ${card.code}`,
-          }),
-          ...s.activity,
-        ],
-      };
-      commit(next);
-      toast(`${isGift ? "השובר" : "הכרטיסייה"} הונפקו בהצלחה · ${card.code}`);
-      return card;
+      const res = domain.createGiftCard(stateRef.current, input);
+      pushState(res.state);
+      syncApi(() =>
+        api.createGiftCard({ ...input, id: res.data.id, code: res.data.code }),
+      );
+      const isGift = res.data.type === "gift";
+      toast(`${isGift ? "השובר" : "הכרטיסייה"} הונפקו בהצלחה · ${res.data.code}`);
+      return res.data;
     },
 
     updateGiftCard(id, patch) {
       const s = stateRef.current;
-      commit({ ...s, giftCards: s.giftCards.map((g) => (g.id === id ? { ...g, ...patch } : g)) });
+      const res = domain.patchGiftCard(s, id, patch);
+      if (!res.data) return;
+      pushState(res.state);
+      syncApi(() => api.updateGiftCard(id, patch));
       toast("הכרטיס עודכן");
     },
 
     redeemGiftCard(id, input) {
-      const s = stateRef.current;
-      const card = s.giftCards.find((g) => g.id === id);
-      if (!card) return { ok: false, error: "הכרטיס לא נמצא" };
-      const status = giftCardStatus(card);
-      if (status === "בוטל") return { ok: false, error: "לא ניתן לממש כרטיס מבוטל" };
-      if (status === "פג תוקף") return { ok: false, error: "תוקף הכרטיס פג" };
-      if (status === "מומש") return { ok: false, error: "ליתרה בכרטיס אין יתרה" };
-
-      let amount: number | undefined;
-      let units: number | undefined;
-      const now = todayISO();
-
+      const res = domain.redeemGiftCard(stateRef.current, id, input);
+      if (!res.ok) return { ok: false, error: res.error };
+      pushState(res.state);
+      syncApi(() => api.redeemGiftCard(id, input));
+      const card = res.data.card;
       if (card.type === "gift") {
-        amount = Math.max(1, Math.round(input.amount ?? 0));
-        if (amount > card.balance) return { ok: false, error: `היתרה בכרטיס היא ${formatILS(card.balance)} בלבד` };
+        toast(
+          `מימוש של ${formatILS(res.data.amount!)} בוצע · יתרה חדשה ${formatILS(card.balance)}`,
+        );
       } else {
-        units = Math.max(1, Math.round(input.units ?? 1));
-        if (units > (card.treatmentsLeft ?? 0)) return { ok: false, error: `נותרו ${card.treatmentsLeft} טיפולים בכרטיס` };
-        amount = units * (card.unitPrice ?? 0);
+        toast(`מימוש של ${res.data.units} טיפולים בוצע · נותרו ${card.treatmentsLeft}`);
       }
-
-      const updatedCard: GiftCard = {
-        ...card,
-        balance: card.type === "gift" ? card.balance - amount! : card.balance,
-        treatmentsLeft: card.type === "service" ? (card.treatmentsLeft ?? 0) - units! : card.treatmentsLeft,
-        transactions: [
-          ...card.transactions,
-          {
-            id: uid("gt"),
-            date: now,
-            kind: "redeem",
-            amount: card.type === "gift" ? amount : undefined,
-            units,
-            description: input.description || "מימוש בכרטיס",
-          },
-        ],
-      };
-
-      const customer = s.customers.find((c) => c.id === card.customerId);
-      let payments = s.payments;
-      let activity: Activity[] = [
-        makeActivity({
-          customerId: card.customerId,
-          type: "card",
-          title: "מימוש בכרטיס",
-          description: `${card.title} · ${card.recipientName} · ${input.description}`,
-          date: card.expiresAt < now ? `${now}T12:00:00` : undefined,
-        }),
-        ...s.activity,
-      ];
-
-      if (input.orderId && amount && amount > 0) {
-        const order = s.orders.find((o) => o.id === input.orderId);
-        if (order) {
-          const payment: Payment = {
-            id: uid("p"),
-            customerId: order.customerId,
-            orderId: order.id,
-            date: now,
-            amount,
-            method: "שובר מתנה",
-            reference: card.code,
-            note: `מימוש ${card.title} · ${card.code}`,
-            status: "שולם",
-          };
-          payments = [payment, ...s.payments];
-          activity = [
-            makeActivity({
-              customerId: order.customerId,
-              type: "payment",
-              title: "תשלום בשובר מתנה",
-              description: `${customer?.firstName ?? ""} ${customer?.lastName ?? ""} · ${formatILS(amount)} עבור הזמנה #${order.number}`,
-            }),
-            ...activity,
-          ];
-        }
-      }
-
-      commit({
-        ...s,
-        giftCards: s.giftCards.map((g) => (g.id === id ? updatedCard : g)),
-        payments,
-        activity,
-      });
-      toast(
-        card.type === "gift"
-          ? `מימוש של ${formatILS(amount!)} בוצע · יתרה חדשה ${formatILS(updatedCard.balance)}`
-          : `מימוש של ${units} טיפולים בוצע · נותרו ${updatedCard.treatmentsLeft}`,
-      );
       return { ok: true };
     },
 
     topUpGiftCard(id, amount) {
-      const s = stateRef.current;
-      const card = s.giftCards.find((g) => g.id === id);
-      if (!card) return { ok: false, error: "הכרטיס לא נמצא" };
-      if (card.type !== "gift") return { ok: false, error: "ניתן לטעון רק שוברי מתנה" };
-      const status = giftCardStatus(card);
-      if (status === "בוטל") return { ok: false, error: "לא ניתן לטעון כרטיס מבוטל" };
-      if (status === "פג תוקף") return { ok: false, error: "תוקף הכרטיס פג — יש להנפיק כרטיס חדש" };
-      const value = Math.max(1, Math.round(amount));
-      const updated: GiftCard = {
-        ...card,
-        balance: card.balance + value,
-        transactions: [
-          ...card.transactions,
-          { id: uid("gt"), date: todayISO(), kind: "topup", amount: value, description: "טעינת יתרה" },
-        ],
-      };
-      commit({
-        ...s,
-        giftCards: s.giftCards.map((g) => (g.id === id ? updated : g)),
-        activity: [
-          makeActivity({
-            customerId: card.customerId,
-            type: "card",
-            title: "טעינה לשובר מתנה",
-            description: `${card.recipientName} · ${formatILS(value)} · יתרה חדשה ${formatILS(updated.balance)}`,
-          }),
-          ...s.activity,
-        ],
-      });
-      toast(`טעינה של ${formatILS(value)} בוצעה · יתרה חדשה ${formatILS(updated.balance)}`);
+      const res = domain.topUpGiftCard(stateRef.current, id, amount);
+      if (!res.ok) return { ok: false, error: res.error };
+      pushState(res.state);
+      syncApi(() => api.topUpGiftCard(id, amount));
+      toast(
+        `טעינה של ${formatILS(res.data.amount)} בוצעה · יתרה חדשה ${formatILS(res.data.card.balance)}`,
+      );
       return { ok: true };
     },
 
     cancelGiftCard(id) {
-      const s = stateRef.current;
-      const card = s.giftCards.find((g) => g.id === id);
-      if (!card) return;
-      const updated: GiftCard = {
-        ...card,
-        cancelled: true,
-        balance: 0,
-        treatmentsLeft: 0,
-        transactions: [
-          ...card.transactions,
-          { id: uid("gt"), date: todayISO(), kind: "cancel", description: "הכרטיס בוטל" },
-        ],
-      };
-      commit({
-        ...s,
-        giftCards: s.giftCards.map((g) => (g.id === id ? updated : g)),
-        activity: [
-          makeActivity({
-            customerId: card.customerId,
-            type: "card",
-            title: "כרטיס בוטל",
-            description: `${card.title} · ${card.code}`,
-          }),
-          ...s.activity,
-        ],
-      });
+      const res = domain.cancelGiftCard(stateRef.current, id);
+      if (!res.data) return;
+      pushState(res.state);
+      syncApi(() => api.cancelGiftCard(id));
       toast("הכרטיס בוטל", "info");
     },
 
     addSavedCard(input) {
-      const s = stateRef.current;
-      const digits = input.cardNumber.replace(/\D/g, "");
-      const card: SavedCard = {
-        id: uid("sc"),
-        customerId: input.customerId,
-        brand: detectBrand(digits),
-        last4: digits.slice(-4),
-        expiry: input.expiry,
-        holderName: input.holderName.trim(),
-        isDefault: Boolean(input.isDefault) || !s.savedCards.some((c) => c.customerId === input.customerId),
-        addedAt: todayISO(),
-      };
-      const customer = s.customers.find((c) => c.id === input.customerId);
-      commit({
-        ...s,
-        savedCards: [
-          card,
-          ...s.savedCards.map((c) =>
-            c.customerId === input.customerId && card.isDefault ? { ...c, isDefault: false } : c,
-          ),
-        ],
-        activity: [
-          makeActivity({
-            customerId: input.customerId,
-            type: "card",
-            title: "כרטיס אשראי נשמר",
-            description: `${customer?.firstName ?? ""} ${customer?.lastName ?? ""} · ${card.brand} •••• ${card.last4}`,
-          }),
-          ...s.activity,
-        ],
-      });
-      toast(`הכרטיס ${card.brand} •••• ${card.last4} נשמר בהצלחה`);
-      return card;
+      const res = domain.createSavedCard(stateRef.current, input);
+      pushState(res.state);
+      syncApi(() => api.createSavedCard({ ...input, id: res.data.id }));
+      toast(`הכרטיס ${res.data.brand} •••• ${res.data.last4} נשמר בהצלחה`);
+      return res.data;
     },
 
     removeSavedCard(id) {
-      const s = stateRef.current;
-      const card = s.savedCards.find((c) => c.id === id);
-      if (!card) return;
-      const rest = s.savedCards.filter((c) => c.id !== id);
-      if (card.isDefault) {
-        const nextDefault = rest.find((c) => c.customerId === card.customerId);
-        if (nextDefault) {
-          const idx = rest.findIndex((c) => c.id === nextDefault.id);
-          rest[idx] = { ...rest[idx], isDefault: true };
-        }
-      }
-      commit({ ...s, savedCards: rest });
+      const res = domain.removeSavedCard(stateRef.current, id);
+      if (!res.data) return;
+      pushState(res.state);
+      syncApi(() => api.removeSavedCard(id));
       toast("כרטיס האשראי הוסר", "info");
     },
 
     setDefaultSavedCard(id) {
-      const s = stateRef.current;
-      const card = s.savedCards.find((c) => c.id === id);
-      if (!card) return;
-      commit({
-        ...s,
-        savedCards: s.savedCards.map((c) =>
-          c.customerId === card.customerId ? { ...c, isDefault: c.id === id } : c,
-        ),
-      });
+      const res = domain.setDefaultSavedCard(stateRef.current, id);
+      if (!res.data) return;
+      pushState(res.state);
+      syncApi(() => api.setDefaultSavedCard(id));
       toast("כרטיס ברירת המחדל עודכן");
     },
 
@@ -756,5 +602,3 @@ export function remainingForOrder(state: AppState, order: WorkOrder): number {
 export function quickDate(days = 0): string {
   return addDays(todayISO(), days);
 }
-
-export type { ServiceKey };

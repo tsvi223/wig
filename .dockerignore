@@ -1,0 +1,11 @@
+.git
+.github
+node_modules
+dist
+**/node_modules
+**/dist
+server/.env
+server/.env.*
+*.log
+*.tsbuildinfo
+.DS_Store

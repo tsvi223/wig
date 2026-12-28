@@ -1,0 +1,22 @@
+# Render Blueprint — deploys the Sheitel API (Docker) connected to MongoDB Atlas.
+# Create the service from the Render dashboard: New → Blueprint → pick this repo.
+services:
+  - type: web
+    name: sheitel-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: MONGODB_URI
+        sync: false # paste your MongoDB Atlas connection string in the Render dashboard
+      - key: JWT_SECRET
+        generateValue: true
+      - key: CORS_ORIGINS
+        value: https://tsvi223.github.io
+      - key: JWT_EXPIRES_IN
+        value: 30d
